@@ -18,7 +18,7 @@ import {
 } from "@/lib/guardian/contracts";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { useFormState, useFormStatus } from "react-dom";
 
 type Action = (state: GuardianActionState, form: FormData) => Promise<GuardianActionState>;
@@ -32,13 +32,19 @@ async function saveWithRecovery(state: GuardianActionState, form: FormData) {
 	}
 }
 
-function Submit({ children, blocked }: { children: ReactNode; blocked: boolean }) {
+function Submit({
+	children,
+	blocked,
+	keepSubmitFocusable,
+}: { children: ReactNode; blocked: boolean; keepSubmitFocusable: boolean }) {
 	const { pending } = useFormStatus();
 	return (
 		<button
 			type="submit"
-			disabled={pending || blocked}
-			className="min-h-12 rounded-md border border-sky-700 px-4 font-medium text-sky-800 disabled:opacity-50"
+			disabled={blocked || (pending && !keepSubmitFocusable)}
+			aria-disabled={pending && keepSubmitFocusable ? true : undefined}
+			onClick={pending && keepSubmitFocusable ? (event) => event.preventDefault() : undefined}
+			className="min-h-12 rounded-md border border-sky-700 px-4 font-medium text-sky-800 disabled:opacity-50 aria-disabled:opacity-50"
 		>
 			{pending ? "処理中…" : children}
 		</button>
@@ -50,12 +56,21 @@ function Operation({
 	submit,
 	children,
 	openInviteId,
-}: { action: Action; submit: string; children?: ReactNode; openInviteId?: string }) {
+	keepSubmitFocusable = false,
+}: {
+	action: Action;
+	submit: string;
+	children?: ReactNode;
+	openInviteId?: string;
+	keepSubmitFocusable?: boolean;
+}) {
 	const [state, formAction] = useFormState(action, GUARDIAN_IDLE);
 	return (
 		<form action={formAction} className="flex flex-col gap-2">
 			{children}
-			<Submit blocked={state.status === "uncertain"}>{submit}</Submit>
+			<Submit blocked={state.status === "uncertain"} keepSubmitFocusable={keepSubmitFocusable}>
+				{submit}
+			</Submit>
 			{state.status === "error" || state.status === "uncertain" ? (
 				<p role="alert">{state.message}</p>
 			) : null}
@@ -71,6 +86,28 @@ function Operation({
 
 function Hidden({ name, value }: { name: string; value: string }) {
 	return <input type="hidden" name={name} value={value} />;
+}
+
+function DeckLimitInput({ deckId, savedLimit }: { deckId: string; savedLimit: number }) {
+	const [edit, setEdit] = useState({ savedLimit, value: String(savedLimit) });
+	// Keep the input mounted when a new saved value arrives so its focus survives.
+	if (edit.savedLimit !== savedLimit) {
+		setEdit({ savedLimit, value: String(savedLimit) });
+	}
+	return (
+		<input
+			id={deckId}
+			name="dailyStudyLimit"
+			className={field}
+			type="number"
+			min={1}
+			max={100}
+			step={1}
+			required
+			value={edit.value}
+			onChange={(event) => setEdit({ savedLimit, value: event.currentTarget.value })}
+		/>
+	);
 }
 
 export function GuardianSettings({
@@ -196,23 +233,12 @@ export function GuardianSettings({
 					{decks?.map((deck) => (
 						<div key={deck.deckId} className="rounded-lg border p-4">
 							<p>取得済みの保存値 {deck.dailyStudyLimit}枚</p>
-							<Operation action={saveWithRecovery} submit="一日最大枚数を保存">
+							<Operation action={saveWithRecovery} submit="一日最大枚数を保存" keepSubmitFocusable>
 								<label htmlFor={deck.deckId}>{deck.name}の一日最大枚数 入力値（未保存）</label>
 								<Hidden name="childId" value={selected.childId} />
 								<Hidden name="linkId" value={selected.linkId} />
 								<Hidden name="deckId" value={deck.deckId} />
-								<input
-									key={deck.dailyStudyLimit}
-									id={deck.deckId}
-									name="dailyStudyLimit"
-									className={field}
-									type="number"
-									min={1}
-									max={100}
-									step={1}
-									required
-									defaultValue={deck.dailyStudyLimit}
-								/>
+								<DeckLimitInput deckId={deck.deckId} savedLimit={deck.dailyStudyLimit} />
 							</Operation>
 						</div>
 					))}
