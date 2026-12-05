@@ -9,7 +9,7 @@ import {
 	revealCard,
 } from "@/actions/session-actions";
 import type { Rating } from "@/lib/srs/types";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { CardBack } from "./CardBack";
 import { CardFront } from "./CardFront";
@@ -28,15 +28,13 @@ type StudyClientProps = {
 
 type StudyState =
 	| { phase: "front"; card: CardFrontData }
-	| { phase: "revealing"; card: CardFrontData }
 	| {
 			phase: "back";
 			card: CardFrontData;
 			backData: CardBackData;
 			preloadedIllustrationUrl?: string | null;
 	  }
-	| { phase: "complete"; summary: StudySummary }
-	| { phase: "loading" };
+	| { phase: "complete"; summary: StudySummary };
 
 const toInitialStudyState = (initialState: StudySessionState): StudyState => {
 	switch (initialState.phase) {
@@ -52,12 +50,13 @@ const toInitialStudyState = (initialState: StudySessionState): StudyState => {
 export function StudyClient({ deckId, deckName, initialState }: StudyClientProps) {
 	const [state, setState] = useState<StudyState>(toInitialStudyState(initialState));
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
-	const [isPending, startTransition] = useTransition();
+	const [isSubmitting, setIsSubmitting] = useState(false);
+	const actionInFlight = useRef(false);
 	const preloadedIllustration = useRef<{
 		card: CardFrontData;
 		value: StudyIllustrationPreload;
 	} | null>(null);
-	const preloadCard = state.phase === "front" || state.phase === "revealing" ? state.card : null;
+	const preloadCard = state.phase === "front" ? state.card : null;
 
 	useEffect(() => {
 		if (!preloadCard) {
@@ -81,13 +80,25 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 		};
 	}, [preloadCard]);
 
-	const currentSessionId = useMemo(() => {
-		if (state.phase === "front" || state.phase === "back") {
-			return state.card.sessionId;
+	const runStudyAction = async (action: () => Promise<void>, failureMessage: string) => {
+		// Lock immediately so repeated clicks in the same render can only submit once.
+		if (actionInFlight.current) {
+			return;
 		}
 
-		return null;
-	}, [state]);
+		actionInFlight.current = true;
+		setIsSubmitting(true);
+		setErrorMessage(null);
+
+		try {
+			await action();
+		} catch {
+			setErrorMessage(failureMessage);
+		} finally {
+			actionInFlight.current = false;
+			setIsSubmitting(false);
+		}
+	};
 
 	const handleReveal = () => {
 		if (state.phase !== "front") {
@@ -95,31 +106,19 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 		}
 
 		const currentCard = state.card;
-		setErrorMessage(null);
-		setState({ phase: "revealing", card: currentCard });
-
-		startTransition(() => {
-			revealCard(currentCard.sessionId)
-				.then((backData) => {
-					const preload = preloadedIllustration.current;
-					setState({
-						phase: "back",
-						card: currentCard,
-						backData,
-						preloadedIllustrationUrl:
-							preload?.card === currentCard && backData.cardId === currentCard.cardId
-								? reusableStudyIllustrationUrl(preload.value, backData.illustrationUrl)
-								: null,
-					});
-				})
-				.catch(() => {
-					setErrorMessage("答えの表示に失敗しました。もう一度ためしてください。");
-					setState({
-						phase: "front",
-						card: currentCard,
-					});
-				});
-		});
+		void runStudyAction(async () => {
+			const backData = await revealCard(currentCard.sessionId);
+			const preload = preloadedIllustration.current;
+			setState({
+				phase: "back",
+				card: currentCard,
+				backData,
+				preloadedIllustrationUrl:
+					preload?.card === currentCard && backData.cardId === currentCard.cardId
+						? reusableStudyIllustrationUrl(preload.value, backData.illustrationUrl)
+						: null,
+			});
+		}, "答えの表示に失敗しました。もう一度ためしてください。");
 	};
 
 	const handleRate = (rating: Rating) => {
@@ -127,38 +126,28 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 			return;
 		}
 
-		const previousState = state;
-		setErrorMessage(null);
-		setState({ phase: "loading" });
+		const currentCard = state.card;
+		void runStudyAction(async () => {
+			const result = await rateCard(currentCard.sessionId, rating);
+			if (result.nextCard) {
+				setState({ phase: "front", card: result.nextCard });
+				return;
+			}
 
-		startTransition(() => {
-			rateCard(previousState.card.sessionId, rating)
-				.then((result) => {
-					if (result.nextCard) {
-						setState({
-							phase: "front",
-							card: result.nextCard,
-						});
-						return;
-					}
-
-					setState({
-						phase: "complete",
-						summary: result.summary ?? {
-							message: "今日の学習おわり！",
-							studiedUniqueCards: previousState.card.progress.total,
-						},
-					});
-				})
-				.catch(() => {
-					setErrorMessage("評価の保存に失敗しました。もう一度ためしてください。");
-					setState(previousState);
-				});
-		});
+			setState({
+				phase: "complete",
+				summary: result.summary ?? {
+					message: "今日の学習おわり！",
+					studiedUniqueCards: currentCard.progress.total,
+				},
+			});
+		}, "評価の保存に失敗しました。もう一度ためしてください。");
 	};
 
+	const currentSessionId = state.phase === "complete" ? null : state.card.sessionId;
+
 	return (
-		<main className="mx-auto w-full max-w-lg px-4 py-2">
+		<main className="mx-auto w-full max-w-lg px-4 py-2" aria-busy={isSubmitting}>
 			{errorMessage ? (
 				<div className="mb-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
 					{errorMessage}
@@ -170,7 +159,7 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 					card={state.card}
 					deckId={deckId}
 					deckName={deckName}
-					disabled={isPending}
+					disabled={isSubmitting}
 					onReveal={handleReveal}
 				/>
 			) : null}
@@ -182,21 +171,13 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 					preloadedIllustrationUrl={state.preloadedIllustrationUrl}
 					deckId={deckId}
 					deckName={deckName}
-					disabled={isPending}
+					disabled={isSubmitting}
 					onRate={handleRate}
 				/>
 			) : null}
 
 			{state.phase === "complete" ? (
 				<SessionComplete deckName={deckName} summary={state.summary} />
-			) : null}
-
-			{state.phase === "loading" || state.phase === "revealing" ? (
-				<div className="flex min-h-[60dvh] items-center justify-center">
-					<div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
-						読み込み中...
-					</div>
-				</div>
 			) : null}
 
 			{currentSessionId ? (
