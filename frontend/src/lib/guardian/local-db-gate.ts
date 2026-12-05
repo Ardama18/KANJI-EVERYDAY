@@ -243,6 +243,41 @@ async function assertLimit(
 	assert.equal(result.data?.daily_study_limit, expected);
 }
 
+async function checkParentSaveAndSuspendOrder(
+	child: Awaited<ReturnType<typeof signIn>>,
+	parent: Awaited<ReturnType<typeof signIn>>,
+	deckId: string,
+	linkId: string,
+	oldLimit: number,
+	parentSaveFirst: boolean
+) {
+	const target = { p_child_id: child.id, p_link_id: linkId };
+	const save = { ...target, p_deck_id: deckId, p_limit: 7 };
+	await assertLimit(child, deckId, oldLimit);
+	if (parentSaveFirst) {
+		const outcome = await ordered(
+			actorStatement(
+				parent.id,
+				`SELECT public.guardian_set_child_limit(${sqlText(child.id)}, ${sqlText(linkId)}, ${sqlText(deckId)}, 7)`
+			),
+			"guardian_suspend",
+			() => child.client.rpc("guardian_suspend", { p_link_id: linkId })
+		);
+		assert.equal(outcome.error, null);
+	} else {
+		const outcome = await ordered(
+			actorStatement(child.id, `SELECT public.guardian_suspend(${sqlText(linkId)})`),
+			"guardian_set_child_limit",
+			() => parent.client.rpc("guardian_set_child_limit", save)
+		);
+		assert.equal(outcome.error?.code, "42501");
+	}
+	assert.equal((await rpc(child, "guardian_bootstrap")).self.status, "suspended");
+	const afterStop = await parent.client.rpc("guardian_set_child_limit", { ...save, p_limit: 19 });
+	assert.equal(afterStop.error?.code, "42501");
+	await assertLimit(child, deckId, parentSaveFirst ? 7 : oldLimit);
+}
+
 async function checkConfirmationAndReleaseOrders(
 	child: Awaited<ReturnType<typeof signIn>>,
 	parent: Awaited<ReturnType<typeof signIn>>,
@@ -685,22 +720,35 @@ async function main() {
 	const daily = await getDailyStudyStatusForActor(child.client, { userId: child.id });
 	assert.equal(daily.contractVersion, 1);
 	assert.equal(daily.state, "IN_PROGRESS");
-	fixtureSql("UPDATE guardian_private.rollout SET enabled = false WHERE singleton");
-	const [concurrentSave] = await Promise.all([
-		parent.client.rpc("guardian_set_child_limit", { ...limit, p_limit: 7 }),
-		rpc(child, "guardian_suspend", { p_link_id: linkId }),
-	]);
-	assert.ok((await parent.client.rpc("guardian_list_child_decks", target)).error);
-	assert.ok((await parent.client.rpc("guardian_set_child_limit", limit)).error);
-	assert.ok((await child.client.rpc("guardian_create_invite")).error);
-	const retained = await child.client
+	const saveFirstChild = await signIn("suspend-save-first-child", password);
+	const saveFirstParent = await signIn("suspend-save-first-parent", password);
+	const { data: saveFirstDeck } = await saveFirstChild.client
 		.from("decks")
-		.select("daily_study_limit")
-		.eq("id", deck.id)
+		.insert({ owner_user_id: saveFirstChild.id, name: "Save before suspension" })
+		.select("id")
 		.single();
-	assert.equal(retained.data?.daily_study_limit, concurrentSave.error ? 8 : 7);
+	assert.ok(saveFirstDeck);
+	const saveFirstCard = randomUUID();
+	const saveFirstSession = randomUUID();
+	seedStudyFixture(saveFirstChild.id, saveFirstDeck.id, saveFirstCard, saveFirstSession);
+	const { linkId: saveFirstLink } = await pair(saveFirstChild, saveFirstParent);
+
+	fixtureSql("UPDATE guardian_private.rollout SET enabled = false WHERE singleton");
+	await checkParentSaveAndSuspendOrder(child, parent, deck.id, linkId, 8, false);
+	assert.ok((await parent.client.rpc("guardian_list_child_decks", target)).error);
+	assert.ok((await child.client.rpc("guardian_create_invite")).error);
 	await assertStudyFixture(child);
 	assert.ok((await admin.rpc("guardian_release", { p_actor_id: parent.id, ...target })).error);
+	await checkParentSaveAndSuspendOrder(
+		saveFirstChild,
+		saveFirstParent,
+		saveFirstDeck.id,
+		saveFirstLink,
+		20,
+		true
+	);
+	await assertStudyFixture(saveFirstChild, saveFirstCard, saveFirstSession);
+	console.log("ordered parent save/child suspension: both commit orders verified");
 
 	fixtureSql("UPDATE guardian_private.rollout SET enabled = true WHERE singleton");
 	const { linkId: otherLink } = await pair(other, parent);
