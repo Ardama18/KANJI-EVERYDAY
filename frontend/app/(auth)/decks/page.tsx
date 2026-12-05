@@ -2,6 +2,7 @@ import { getDecksWithCounts } from "@/actions/deck-actions";
 import { CreateDeckForm } from "@/components/deck/CreateDeckForm";
 import { DeckCard } from "@/components/deck/DeckCard";
 import { getTodayJST } from "@/lib/date";
+import { guardianSettingsAvailable } from "@/lib/guardian/contracts";
 import { getGuardianBootstrap } from "@/lib/guardian/server";
 import Link from "next/link";
 
@@ -21,7 +22,7 @@ export default async function DecksPage() {
 	return (
 		<main className="mx-auto w-full max-w-5xl px-4 py-6">
 			<h1 className="text-2xl font-bold text-slate-900">{DECKS_PAGE_TITLE}</h1>
-			{guardian?.enabled ? (
+			{guardianSettingsAvailable(guardian) ? (
 				<Link href="/guardian" className="inline-flex min-h-12 items-center text-sky-800">
 					保護者設定
 				</Link>

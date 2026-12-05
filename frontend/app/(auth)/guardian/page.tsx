@@ -1,4 +1,5 @@
 import { GuardianSettings } from "@/components/guardian/GuardianSettings";
+import { guardianSettingsAvailable } from "@/lib/guardian/contracts";
 import { getGuardianBootstrap, listGuardianChildDecks } from "@/lib/guardian/server";
 import Link from "next/link";
 
@@ -12,7 +13,7 @@ export default async function GuardianPage({ searchParams }: { searchParams: { c
 				デッキ一覧へ
 			</Link>
 			<h1 className="text-2xl font-bold">保護者設定</h1>
-			{settings?.enabled ? (
+			{settings && guardianSettingsAvailable(settings) ? (
 				<GuardianSettings settings={settings} selected={selected} decks={decks} />
 			) : (
 				<p>保護者設定を利用できません。</p>

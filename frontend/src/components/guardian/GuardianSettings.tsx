@@ -11,6 +11,7 @@ import {
 } from "@/actions/guardian-actions";
 import {
 	GUARDIAN_IDLE,
+	GUARDIAN_SAVE_UNCERTAIN,
 	type GuardianActionState,
 	type GuardianBootstrap,
 	type GuardianDecks,
@@ -23,12 +24,20 @@ import { useFormState, useFormStatus } from "react-dom";
 type Action = (state: GuardianActionState, form: FormData) => Promise<GuardianActionState>;
 const field = "min-h-12 rounded-md border border-slate-300 px-3";
 
-function Submit({ children }: { children: ReactNode }) {
+async function saveWithRecovery(state: GuardianActionState, form: FormData) {
+	try {
+		return await saveGuardianDeckLimit(state, form);
+	} catch {
+		return GUARDIAN_SAVE_UNCERTAIN;
+	}
+}
+
+function Submit({ children, blocked }: { children: ReactNode; blocked: boolean }) {
 	const { pending } = useFormStatus();
 	return (
 		<button
 			type="submit"
-			disabled={pending}
+			disabled={pending || blocked}
 			className="min-h-12 rounded-md border border-sky-700 px-4 font-medium text-sky-800 disabled:opacity-50"
 		>
 			{pending ? "処理中…" : children}
@@ -46,8 +55,10 @@ function Operation({
 	return (
 		<form action={formAction} className="flex flex-col gap-2">
 			{children}
-			<Submit>{submit}</Submit>
-			{state.status === "error" ? <p role="alert">{state.message}</p> : null}
+			<Submit blocked={state.status === "uncertain"}>{submit}</Submit>
+			{state.status === "error" || state.status === "uncertain" ? (
+				<p role="alert">{state.message}</p>
+			) : null}
 			{state.status === "success" ? <output>{state.message}</output> : null}
 			{state.status === "success" && state.invite && state.invite.inviteId === openInviteId ? (
 				<p>
@@ -99,7 +110,8 @@ export function GuardianSettings({
 			{settings.self.status === "suspended" ? (
 				<p>保護者のアクセスは停止しています。現在の上限で学習を続けられます。</p>
 			) : null}
-			{settings.self.status === "unmanaged" ? (
+			{!settings.enabled ? <p>新しい親子連携の受付を停止しています。</p> : null}
+			{settings.enabled && settings.self.status === "unmanaged" ? (
 				<>
 					{settings.canInvite ? (
 						<section className="grid gap-2">
@@ -139,7 +151,7 @@ export function GuardianSettings({
 					{invite.status === "waiting" ? (
 						<p>子どもの端末で同じ照合コードを確認してください。</p>
 					) : null}
-					{invite.status === "confirm" && invite.verificationCode ? (
+					{settings.enabled && invite.status === "confirm" && invite.verificationCode ? (
 						<Operation action={confirmGuardianInvite} submit="照合コードが一致したので連携する">
 							<p>連携すると保護者が一日最大枚数を変更できるようになります。</p>
 							<Hidden name="inviteId" value={invite.inviteId} />
@@ -173,14 +185,24 @@ export function GuardianSettings({
 						<p role="alert">デッキを取得できませんでした。設定を開き直してください。</p>
 					) : null}
 					{decks?.length === 0 ? <p>デッキがまだありません。</p> : null}
+					{decks?.length ? (
+						<a
+							href={`/guardian?child=${selected.childId}`}
+							className="inline-flex min-h-12 items-center text-sky-800"
+						>
+							保存値を再取得して入力を戻す
+						</a>
+					) : null}
 					{decks?.map((deck) => (
 						<div key={deck.deckId} className="rounded-lg border p-4">
-							<Operation action={saveGuardianDeckLimit} submit="一日最大枚数を保存">
-								<label htmlFor={deck.deckId}>{deck.name}の一日最大枚数</label>
+							<p>取得済みの保存値 {deck.dailyStudyLimit}枚</p>
+							<Operation action={saveWithRecovery} submit="一日最大枚数を保存">
+								<label htmlFor={deck.deckId}>{deck.name}の一日最大枚数 入力値（未保存）</label>
 								<Hidden name="childId" value={selected.childId} />
 								<Hidden name="linkId" value={selected.linkId} />
 								<Hidden name="deckId" value={deck.deckId} />
 								<input
+									key={deck.dailyStudyLimit}
 									id={deck.deckId}
 									name="dailyStudyLimit"
 									className={field}

@@ -37,6 +37,21 @@ export type GuardianDecks = z.infer<typeof guardianDecks>;
 export type GuardianActionState =
 	| { status: "idle" }
 	| { status: "error"; message: string }
+	| { status: "uncertain"; message: string }
 	| { status: "success"; message: string; invite?: z.infer<typeof guardianInvite> };
 
 export const GUARDIAN_IDLE: GuardianActionState = { status: "idle" };
+export const GUARDIAN_SAVE_UNCERTAIN: GuardianActionState = {
+	status: "uncertain",
+	message: "保存結果を確認できませんでした。保存値を再取得してから入力し直してください。",
+};
+
+export function guardianSettingsAvailable(settings: GuardianBootstrap | null): boolean {
+	return (
+		settings !== null &&
+		(settings.enabled ||
+			settings.self.status !== "unmanaged" ||
+			settings.children.length > 0 ||
+			settings.pending.length > 0)
+	);
+}

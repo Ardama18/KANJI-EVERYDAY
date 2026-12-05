@@ -79,6 +79,11 @@ describe("guardian actions", () => {
 		expect(mocks.rpc).not.toHaveBeenCalled();
 	});
 
+	it("reports an uncertain outcome if the request may have committed before losing its response", async () => {
+		mocks.rpc.mockResolvedValue({ data: null, error: { message: "connection lost" }, status: 0 });
+		expect((await saveGuardianDeckLimit(GUARDIAN_IDLE, form())).status).toBe("uncertain");
+	});
+
 	it("takes the actor from the reauthenticated session and closes only the temporary session", async () => {
 		expect((await releaseGuardianLink(GUARDIAN_IDLE, form())).status).toBe("success");
 		expect(mocks.signOut).toHaveBeenCalledWith({ scope: "local" });

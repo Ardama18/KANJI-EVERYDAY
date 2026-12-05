@@ -1,7 +1,12 @@
 "use server";
 
 import { getPublicEnvConfig } from "@/lib/env";
-import { type GuardianActionState, guardianId, guardianInvite } from "@/lib/guardian/contracts";
+import {
+	GUARDIAN_SAVE_UNCERTAIN,
+	type GuardianActionState,
+	guardianId,
+	guardianInvite,
+} from "@/lib/guardian/contracts";
 import { createServerClient, createServiceRoleClient } from "@/lib/supabase/server";
 import { createClient } from "@supabase/supabase-js";
 import { revalidatePath } from "next/cache";
@@ -104,15 +109,21 @@ export async function saveGuardianDeckLimit(
 	if (!childId || !linkId || !deckId || limit === undefined) return error;
 	const actor = await authenticatedClient();
 	if (!actor) return error;
-	const result = await actor.client.rpc("guardian_set_child_limit", {
-		p_child_id: childId,
-		p_link_id: linkId,
-		p_deck_id: deckId,
-		p_limit: limit,
-	});
-	if (result.error || !result.data) return error;
-	revalidatePath(`/decks/${deckId}`);
-	return done("一日最大枚数を保存しました。次に開始する学習から反映されます。");
+	try {
+		const result = await actor.client.rpc("guardian_set_child_limit", {
+			p_child_id: childId,
+			p_link_id: linkId,
+			p_deck_id: deckId,
+			p_limit: limit,
+		});
+		if (result.status === 0 || result.status >= 500) return GUARDIAN_SAVE_UNCERTAIN;
+		if (result.error) return error;
+		if (!result.data) return GUARDIAN_SAVE_UNCERTAIN;
+		revalidatePath(`/decks/${deckId}`);
+		return done("一日最大枚数を保存しました。次に開始する学習から反映されます。");
+	} catch {
+		return GUARDIAN_SAVE_UNCERTAIN;
+	}
 }
 
 export async function suspendGuardianLink(

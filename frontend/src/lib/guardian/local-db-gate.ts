@@ -11,6 +11,7 @@ import { createMcpToolServices } from "@/lib/mcp/services";
 import type { Database } from "@/types/database";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { actorStatement, sqlText, waitForDatabase, withHeldTransaction } from "./local-lock-gate";
 
 const mode = process.argv[2];
 const url = new URL(process.env.GUARDIAN_API_URL ?? "");
@@ -52,34 +53,43 @@ function baselineFixture(userId: string) {
 const studyCardId = "ad000010-0000-4000-8000-000000000010";
 const studySessionId = "ad000011-0000-4000-8000-000000000011";
 
-function seedStudyFixture(userId: string, deckId: string) {
+function seedStudyFixture(
+	userId: string,
+	deckId: string,
+	cardId = studyCardId,
+	sessionId = studySessionId
+) {
 	assert.ok(/^[0-9a-f-]{36}$/.test(userId) && /^[0-9a-f-]{36}$/.test(deckId));
 	fixtureSql(`
 		INSERT INTO public.cards (id,owner_user_id,visibility,skill,pattern,front_text,back_text,card_key)
-		  VALUES ('${studyCardId}','${userId}','private','reading','R1','月','つき',repeat('1',64));
-		INSERT INTO public.deck_cards (deck_id,card_id) VALUES ('${deckId}','${studyCardId}');
-		INSERT INTO public.review_states (user_id,card_id,level,due_date) VALUES ('${userId}','${studyCardId}',1,'2000-01-01');
+		  VALUES ('${cardId}','${userId}','private','reading','R1','月','つき',repeat('1',64));
+		INSERT INTO public.deck_cards (deck_id,card_id) VALUES ('${deckId}','${cardId}');
+		INSERT INTO public.review_states (user_id,card_id,level,due_date) VALUES ('${userId}','${cardId}',1,'2000-01-01');
 		INSERT INTO public.study_sessions (id,user_id,deck_id,queue_learn,current_card_id,revealed)
-		  VALUES ('${studySessionId}','${userId}','${deckId}',jsonb_build_array('${studyCardId}'::text),'${studyCardId}',true);
+		  VALUES ('${sessionId}','${userId}','${deckId}',jsonb_build_array('${cardId}'::text),'${cardId}',true);
 	`);
 }
 
-async function assertStudyFixture(actor: Awaited<ReturnType<typeof signIn>>) {
+async function assertStudyFixture(
+	actor: Awaited<ReturnType<typeof signIn>>,
+	cardId = studyCardId,
+	sessionId = studySessionId
+) {
 	const session = await actor.client
 		.from("study_sessions")
 		.select("queue_learn,current_card_id,revealed,finished_at")
-		.eq("id", studySessionId)
+		.eq("id", sessionId)
 		.single();
 	assert.deepEqual(session.data, {
-		queue_learn: [studyCardId],
-		current_card_id: studyCardId,
+		queue_learn: [cardId],
+		current_card_id: cardId,
 		revealed: true,
 		finished_at: null,
 	});
 	const review = await actor.client
 		.from("review_states")
 		.select("level,due_date")
-		.eq("card_id", studyCardId)
+		.eq("card_id", cardId)
 		.single();
 	assert.deepEqual(review.data, { level: 1, due_date: "2000-01-01" });
 }
@@ -158,6 +168,208 @@ async function pair(
 	]);
 	assert.equal(attempts.filter((result) => result.error === null && result.data).length, 1);
 	return attempts.find((result) => result.error === null)?.data;
+}
+
+async function waitForRpc(name: string) {
+	await waitForDatabase(
+		() =>
+			fixtureSql(`SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE pid <> pg_backend_pid() AND wait_event_type = 'Lock'
+			  AND query LIKE ${sqlText(`%${name}%`)})`) === "t",
+		`second operation did not wait for the first: ${name}`
+	);
+}
+
+async function expiresWhileWaiting(
+	child: Awaited<ReturnType<typeof signIn>>,
+	parent: Awaited<ReturnType<typeof signIn>>,
+	phase: "claim" | "confirm"
+) {
+	const invite = await rpc(child, "guardian_create_invite");
+	const claim =
+		phase === "confirm"
+			? await rpc(parent, "guardian_claim_invite", { p_code: invite.code })
+			: null;
+	const row = `id = ${sqlText(invite.inviteId)}`;
+	fixtureSql(
+		`UPDATE guardian_private.invites SET expires_at = clock_timestamp() + interval '2 seconds' WHERE ${row}`
+	);
+	const result = await withHeldTransaction(
+		`SELECT id FROM guardian_private.invites WHERE ${row} FOR UPDATE;`,
+		async () => {
+			const deadlineReached = () =>
+				fixtureSql(
+					`SELECT clock_timestamp() >= expires_at FROM guardian_private.invites WHERE ${row}`
+				) === "t";
+			assert.equal(deadlineReached(), false, "request begins before expiry");
+			const pending =
+				phase === "claim"
+					? parent.client.rpc("guardian_claim_invite", { p_code: invite.code }).then((x) => x)
+					: child.client
+							.rpc("guardian_confirm_invite", {
+								p_invite_id: invite.inviteId,
+								p_verification_code: claim.verificationCode,
+							})
+							.then((x) => x);
+			await waitForRpc(`guardian_${phase}_invite`);
+			await waitForDatabase(deadlineReached, "database clock did not reach invite expiry");
+			return { pending };
+		}
+	);
+	const settled = await result.pending;
+	assert.equal(settled.data, null, `${phase} must not succeed after expiry`);
+	assert.equal((await rpc(child, "guardian_bootstrap")).self.status, "unmanaged");
+}
+
+async function ordered<T>(first: string, secondName: string, startSecond: () => PromiseLike<T>) {
+	const { pending } = await withHeldTransaction(first, async () => {
+		const pending = Promise.resolve(startSecond());
+		await waitForRpc(secondName);
+		return { pending };
+	});
+	return await pending;
+}
+
+async function assertLimit(
+	child: Awaited<ReturnType<typeof signIn>>,
+	deckId: string,
+	expected: number
+) {
+	const result = await child.client
+		.from("decks")
+		.select("daily_study_limit")
+		.eq("id", deckId)
+		.single();
+	assert.equal(result.data?.daily_study_limit, expected);
+}
+
+async function checkConfirmationAndReleaseOrders(
+	child: Awaited<ReturnType<typeof signIn>>,
+	parent: Awaited<ReturnType<typeof signIn>>,
+	deckId: string
+) {
+	for (const ownSaveFirst of [true, false]) {
+		const invite = await rpc(child, "guardian_create_invite");
+		const claim = await rpc(parent, "guardian_claim_invite", { p_code: invite.code });
+		const confirm = { p_invite_id: invite.inviteId, p_verification_code: claim.verificationCode };
+		const ownSave = { p_deck_id: deckId, p_limit: ownSaveFirst ? 14 : 19 };
+		if (ownSaveFirst) {
+			const outcome = await ordered(
+				actorStatement(child.id, `SELECT public.guardian_set_own_limit(${sqlText(deckId)}, 14)`),
+				"guardian_confirm_invite",
+				() => child.client.rpc("guardian_confirm_invite", confirm)
+			);
+			assert.equal(outcome.error, null);
+		} else {
+			const outcome = await ordered(
+				actorStatement(
+					child.id,
+					`SELECT public.guardian_confirm_invite(${sqlText(invite.inviteId)}, ${sqlText(claim.verificationCode)})`
+				),
+				"guardian_set_own_limit",
+				() => child.client.rpc("guardian_set_own_limit", ownSave)
+			);
+			assert.equal(outcome.error?.code, "42501");
+		}
+		const { linkId } = (await rpc(child, "guardian_bootstrap")).self;
+		await assertLimit(child, deckId, 14);
+		await assertStudyFixture(child);
+		assert.equal(
+			(
+				await admin.rpc("guardian_release", {
+					p_actor_id: parent.id,
+					p_child_id: child.id,
+					p_link_id: linkId,
+				})
+			).error,
+			null
+		);
+	}
+	for (const parentSaveFirst of [true, false]) {
+		const { linkId } = await pair(child, parent);
+		const target = { p_child_id: child.id, p_link_id: linkId };
+		const release = { ...target, p_actor_id: parent.id };
+		if (parentSaveFirst) {
+			const outcome = await ordered(
+				actorStatement(
+					parent.id,
+					`SELECT public.guardian_set_child_limit(${sqlText(child.id)}, ${sqlText(linkId)}, ${sqlText(deckId)}, 15)`
+				),
+				"guardian_release",
+				() => admin.rpc("guardian_release", release)
+			);
+			assert.equal(outcome.error, null);
+		} else {
+			const outcome = await ordered(
+				actorStatement(
+					parent.id,
+					`SELECT public.guardian_release(${sqlText(parent.id)}, ${sqlText(child.id)}, ${sqlText(linkId)})`,
+					"service_role"
+				),
+				"guardian_set_child_limit",
+				() =>
+					parent.client.rpc("guardian_set_child_limit", {
+						...target,
+						p_deck_id: deckId,
+						p_limit: 19,
+					})
+			);
+			assert.equal(outcome.error?.code, "42501");
+		}
+		assert.equal((await rpc(child, "guardian_bootstrap")).self.status, "unmanaged");
+		await assertLimit(child, deckId, 15);
+		await assertStudyFixture(child);
+	}
+	console.log(
+		"ordered owner save/confirmation and parent save/release: both commit orders verified"
+	);
+}
+
+async function checkParentDeletionOrders(password: string) {
+	for (const parentSaveFirst of [true, false]) {
+		const child = await signIn(`delete-child-${Number(parentSaveFirst)}`, password);
+		const parent = await signIn(`delete-parent-${Number(parentSaveFirst)}`, password);
+		const cardId = randomUUID();
+		const sessionId = randomUUID();
+		const { data: deck } = await child.client
+			.from("decks")
+			.insert({ owner_user_id: child.id, name: "Deletion order" })
+			.select("id")
+			.single();
+		assert.ok(deck);
+		seedStudyFixture(child.id, deck.id, cardId, sessionId);
+		const { linkId } = await pair(child, parent);
+		const deleteParent = `/* guardian_delete_second */ DELETE FROM auth.users WHERE id = ${sqlText(parent.id)};`;
+		const target = { p_child_id: child.id, p_link_id: linkId };
+		if (parentSaveFirst) {
+			await ordered(
+				actorStatement(
+					parent.id,
+					`SELECT public.guardian_set_child_limit(${sqlText(child.id)}, ${sqlText(linkId)}, ${sqlText(deck.id)}, 16)`
+				),
+				"guardian_delete_second",
+				() => withHeldTransaction(deleteParent, async () => undefined)
+			);
+		} else {
+			const outcome = await ordered(deleteParent, "guardian_set_child_limit", () =>
+				parent.client.rpc("guardian_set_child_limit", {
+					...target,
+					p_deck_id: deck.id,
+					p_limit: 16,
+				})
+			);
+			assert.equal(outcome.error?.code, "42501");
+		}
+		assert.equal((await rpc(child, "guardian_bootstrap")).self.status, "suspended");
+		assert.equal(
+			(await child.client.rpc("guardian_set_own_limit", { p_deck_id: deck.id, p_limit: 19 })).error
+				?.code,
+			"42501"
+		);
+		await assertLimit(child, deck.id, parentSaveFirst ? 16 : 20);
+		await assertStudyFixture(child, cardId, sessionId);
+	}
+	console.log("ordered parent save/deletion: both commit orders verified");
 }
 
 async function oauthClient(actor: Awaited<ReturnType<typeof signIn>>) {
@@ -310,10 +522,56 @@ async function main() {
 	assert.deepEqual([directClaims.aud].flat(), ["authenticated"], "first-party audience");
 	assert.equal(directClaims.client_id ?? null, null, "first-party token has no OAuth client");
 	await rpc(child, "guardian_set_own_limit", { p_deck_id: deck.id, p_limit: 12 });
+	await expiresWhileWaiting(child, parent, "claim");
+	await expiresWhileWaiting(child, parent, "confirm");
+	console.log("invitation claims and confirmations expire while waiting for a database lock");
+	await checkConfirmationAndReleaseOrders(child, parent, deck.id);
+	await checkParentDeletionOrders(password);
+	await rpc(child, "guardian_set_own_limit", { p_deck_id: deck.id, p_limit: 12 });
 	const { linkId: firstLink } = await pair(child, parent);
 	const releaseArgs = { p_actor_id: parent.id, p_child_id: child.id, p_link_id: firstLink };
 	assert.ok((await parent.client.rpc("guardian_release", releaseArgs)).error);
+	const pauseInvite = await rpc(other, "guardian_create_invite");
+	const pauseClaim = await rpc(parent, "guardian_claim_invite", { p_code: pauseInvite.code });
+	const openChild = await signIn("paused-open-child", password);
+	const unclaimed = await rpc(openChild, "guardian_create_invite");
+	fixtureSql("UPDATE guardian_private.rollout SET enabled = false WHERE singleton");
+	assert.ok((await other.client.rpc("guardian_create_invite")).error);
+	assert.equal(
+		(await parent.client.rpc("guardian_claim_invite", { p_code: unclaimed.code })).data,
+		null
+	);
+	assert.deepEqual(
+		(await rpc(openChild, "guardian_bootstrap")).pending.map(
+			(entry: { status: string }) => entry.status
+		),
+		["open"]
+	);
+	assert.equal(
+		(
+			await other.client.rpc("guardian_confirm_invite", {
+				p_invite_id: pauseInvite.inviteId,
+				p_verification_code: pauseClaim.verificationCode,
+			})
+		).error?.code,
+		"42501"
+	);
+	await rpc(other, "guardian_cancel_invite", { p_invite_id: pauseInvite.inviteId });
+	await rpc(openChild, "guardian_cancel_invite", { p_invite_id: unclaimed.inviteId });
+	assert.equal(
+		(
+			await rpc(parent, "guardian_list_child_decks", { p_child_id: child.id, p_link_id: firstLink })
+		)[0].dailyStudyLimit,
+		12
+	);
+	await rpc(parent, "guardian_set_child_limit", {
+		p_child_id: child.id,
+		p_link_id: firstLink,
+		p_deck_id: deck.id,
+		p_limit: 12,
+	});
 	assert.equal((await admin.rpc("guardian_release", releaseArgs)).error, null);
+	fixtureSql("UPDATE guardian_private.rollout SET enabled = true WHERE singleton");
 	assert.equal(
 		(await rpc(child, "guardian_set_own_limit", { p_deck_id: deck.id, p_limit: 12 }))
 			.dailyStudyLimit,
@@ -427,6 +685,7 @@ async function main() {
 	const daily = await getDailyStudyStatusForActor(child.client, { userId: child.id });
 	assert.equal(daily.contractVersion, 1);
 	assert.equal(daily.state, "IN_PROGRESS");
+	fixtureSql("UPDATE guardian_private.rollout SET enabled = false WHERE singleton");
 	const [concurrentSave] = await Promise.all([
 		parent.client.rpc("guardian_set_child_limit", { ...limit, p_limit: 7 }),
 		rpc(child, "guardian_suspend", { p_link_id: linkId }),
@@ -443,6 +702,7 @@ async function main() {
 	await assertStudyFixture(child);
 	assert.ok((await admin.rpc("guardian_release", { p_actor_id: parent.id, ...target })).error);
 
+	fixtureSql("UPDATE guardian_private.rollout SET enabled = true WHERE singleton");
 	const { linkId: otherLink } = await pair(other, parent);
 	const otherTarget = { p_child_id: other.id, p_link_id: otherLink };
 	const otherDecks = await rpc(parent, "guardian_list_child_decks", otherTarget);

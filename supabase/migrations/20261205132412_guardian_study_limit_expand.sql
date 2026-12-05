@@ -99,10 +99,13 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT enabled FROM guardian_private.rollout WHERE singleton
 $$;
 
-CREATE FUNCTION guardian_private.require_enabled() RETURNS void
-LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
+-- Closing intake waits for admitted invitation changes to finish.
+CREATE FUNCTION guardian_private.require_new_links_open() RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE accepting boolean;
 BEGIN
-  IF guardian_private.enabled() IS DISTINCT FROM true THEN
+  SELECT enabled INTO accepting FROM guardian_private.rollout WHERE singleton FOR SHARE;
+  IF accepting IS DISTINCT FROM true THEN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
   END IF;
 END;
@@ -149,14 +152,14 @@ DECLARE
   code text := encode(extensions.gen_random_bytes(16), 'hex');
   invite guardian_private.invites%ROWTYPE;
 BEGIN
-  PERFORM guardian_private.require_enabled();
   PERFORM guardian_private.lock_accounts(actor_id);
   IF EXISTS (SELECT FROM guardian_private.links WHERE child_id = actor_id OR parent_id = actor_id) THEN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
   END IF;
   DELETE FROM guardian_private.invites WHERE child_id = actor_id;
+  PERFORM guardian_private.require_new_links_open();
   INSERT INTO guardian_private.invites (child_id, digest, expires_at)
-    VALUES (actor_id, extensions.digest(code, 'sha256'), statement_timestamp() + interval '10 minutes')
+    VALUES (actor_id, extensions.digest(code, 'sha256'), clock_timestamp() + interval '10 minutes')
     RETURNING * INTO invite;
   RETURN jsonb_build_object('inviteId', invite.id, 'code', code, 'expiresAt', invite.expires_at);
 END;
@@ -167,26 +170,32 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   actor_id uuid := guardian_private.actor();
   attempt_count integer;
+  attempted_at timestamptz;
   invite guardian_private.invites%ROWTYPE;
 BEGIN
-  PERFORM guardian_private.require_enabled();
+  IF guardian_private.enabled() IS DISTINCT FROM true THEN RETURN NULL; END IF;
   PERFORM guardian_private.lock_accounts(actor_id);
+  attempted_at := clock_timestamp();
   INSERT INTO guardian_private.claim_attempts AS a (actor_id, window_until, attempts)
-    VALUES (actor_id, statement_timestamp() + interval '10 minutes', 1)
+    VALUES (actor_id, attempted_at + interval '10 minutes', 1)
     ON CONFLICT ON CONSTRAINT claim_attempts_pkey DO UPDATE SET
-      attempts = CASE WHEN a.window_until <= statement_timestamp() THEN 1 ELSE least(a.attempts + 1, 11) END,
-      window_until = CASE WHEN a.window_until <= statement_timestamp() THEN excluded.window_until ELSE a.window_until END
+      attempts = CASE WHEN a.window_until <= attempted_at THEN 1 ELSE least(a.attempts + 1, 11) END,
+      window_until = CASE WHEN a.window_until <= attempted_at THEN excluded.window_until ELSE a.window_until END
     RETURNING attempts INTO attempt_count;
   IF attempt_count > 10 OR p_code IS NULL OR p_code !~ '^[0-9a-f]{32}$'
       OR EXISTS (SELECT FROM guardian_private.links WHERE child_id = actor_id) THEN
     RETURN NULL;
   END IF;
+  SELECT * INTO invite FROM guardian_private.invites i
+    WHERE i.digest = extensions.digest(p_code, 'sha256') AND i.child_id <> actor_id
+      AND i.parent_id IS NULL FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  PERFORM guardian_private.require_new_links_open();
+  IF invite.expires_at <= clock_timestamp() THEN RETURN NULL; END IF;
   UPDATE guardian_private.invites i
     SET parent_id = actor_id, verification_code = encode(extensions.gen_random_bytes(4), 'hex')
-    WHERE i.digest = extensions.digest(p_code, 'sha256') AND i.child_id <> actor_id
-      AND i.parent_id IS NULL AND i.expires_at > statement_timestamp()
+    WHERE i.id = invite.id
     RETURNING * INTO invite;
-  IF NOT FOUND THEN RETURN NULL; END IF;
   RETURN jsonb_build_object('inviteId', invite.id, 'verificationCode', invite.verification_code, 'expiresAt', invite.expires_at);
 END;
 $$;
@@ -195,7 +204,6 @@ CREATE FUNCTION public.guardian_cancel_invite(p_invite_id uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE actor_id uuid := guardian_private.actor();
 BEGIN
-  PERFORM guardian_private.require_enabled();
   DELETE FROM guardian_private.invites i WHERE i.id = p_invite_id AND (i.child_id = actor_id OR i.parent_id = actor_id);
   IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted'; END IF;
   RETURN jsonb_build_object('inviteId', p_invite_id);
@@ -208,22 +216,27 @@ DECLARE
   actor_id uuid := guardian_private.actor();
   candidate uuid;
   confirmed_link uuid;
+  expires_at_value timestamptz;
 BEGIN
-  PERFORM guardian_private.require_enabled();
   SELECT parent_id INTO candidate FROM guardian_private.invites WHERE id = p_invite_id AND child_id = actor_id;
   IF candidate IS NULL OR candidate = actor_id OR p_verification_code IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
   END IF;
   PERFORM guardian_private.lock_accounts(actor_id, candidate);
-  DELETE FROM guardian_private.invites
+  SELECT expires_at INTO expires_at_value FROM guardian_private.invites
     WHERE id = p_invite_id AND child_id = actor_id AND parent_id = candidate
-      AND verification_code = p_verification_code AND expires_at > statement_timestamp();
+      AND verification_code = p_verification_code FOR UPDATE;
   IF NOT FOUND OR EXISTS (
     SELECT FROM guardian_private.links
     WHERE child_id IN (actor_id, candidate) OR parent_id = actor_id
   ) THEN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
   END IF;
+  PERFORM guardian_private.require_new_links_open();
+  IF expires_at_value <= clock_timestamp() THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
+  END IF;
+  DELETE FROM guardian_private.invites WHERE id = p_invite_id;
   INSERT INTO guardian_private.links (child_id, parent_id) VALUES (actor_id, candidate) RETURNING link_id INTO confirmed_link;
   DELETE FROM guardian_private.invites WHERE child_id = candidate OR parent_id = actor_id;
   INSERT INTO guardian_private.audit (actor_id, child_id, link_id, operation) VALUES (actor_id, actor_id, confirmed_link, 'link');
@@ -263,7 +276,6 @@ CREATE FUNCTION public.guardian_list_child_decks(p_child_id uuid, p_link_id uuid
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE actor_id uuid := guardian_private.actor();
 BEGIN
-  PERFORM guardian_private.require_enabled();
   IF NOT EXISTS (SELECT FROM guardian_private.links WHERE child_id = p_child_id AND parent_id = actor_id AND link_id = p_link_id AND NOT suspended) THEN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted';
   END IF;
@@ -278,7 +290,6 @@ CREATE FUNCTION public.guardian_set_child_limit(p_child_id uuid, p_link_id uuid,
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE actor_id uuid := guardian_private.actor();
 BEGIN
-  PERFORM guardian_private.require_enabled();
   PERFORM guardian_private.lock_accounts(p_child_id);
   PERFORM 1 FROM guardian_private.links WHERE child_id = p_child_id AND parent_id = actor_id AND link_id = p_link_id AND NOT suspended FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Guardian operation not permitted'; END IF;
@@ -290,7 +301,6 @@ CREATE FUNCTION public.guardian_suspend(p_link_id uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE actor_id uuid := guardian_private.actor();
 BEGIN
-  PERFORM guardian_private.require_enabled();
   PERFORM guardian_private.lock_accounts(actor_id);
   UPDATE guardian_private.links SET suspended = true
     WHERE child_id = actor_id AND link_id = p_link_id AND NOT suspended AND parent_id IS NOT NULL;
@@ -303,7 +313,6 @@ $$;
 CREATE FUNCTION public.guardian_release(p_actor_id uuid, p_child_id uuid, p_link_id uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  PERFORM guardian_private.require_enabled();
   PERFORM guardian_private.lock_accounts(p_child_id);
   DELETE FROM guardian_private.links
     WHERE child_id = p_child_id AND parent_id = p_actor_id AND link_id = p_link_id AND NOT suspended;
@@ -341,7 +350,7 @@ $$;
 ALTER FUNCTION guardian_private.actor() OWNER TO s10_migration_owner;
 ALTER FUNCTION guardian_private.lock_accounts(uuid,uuid) OWNER TO s10_migration_owner;
 ALTER FUNCTION guardian_private.enabled() OWNER TO s10_migration_owner;
-ALTER FUNCTION guardian_private.require_enabled() OWNER TO s10_migration_owner;
+ALTER FUNCTION guardian_private.require_new_links_open() OWNER TO s10_migration_owner;
 ALTER FUNCTION guardian_private.write_limit(uuid,uuid,uuid,uuid,integer) OWNER TO s10_migration_owner;
 
 COMMIT;
