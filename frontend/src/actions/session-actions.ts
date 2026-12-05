@@ -944,6 +944,35 @@ export async function getNextCard(sessionId: string): Promise<CardFrontData | nu
 	return toCardFrontData(session.id, card, progress);
 }
 
+export async function getStudyIllustrationPreload(
+	sessionId: string,
+	cardId: string
+): Promise<{ url: string; expiresInSeconds: number } | null> {
+	const supabase = createServerClient();
+	const userId = await requireAuthenticatedUserId(supabase);
+	const session = await requireSessionOwner(supabase, sessionId, userId);
+	await requireActiveDeckForSession(supabase, session.deck_id, userId);
+
+	if (session.finished_at || session.revealed || session.current_card_id !== cardId) {
+		return null;
+	}
+
+	const card = await fetchCardById(supabase, cardId);
+	if (card.illustration_key === null) {
+		return null;
+	}
+
+	const illustration = await fetchLatestIllustrationByKey(supabase, userId, card.illustration_key);
+	if (illustration?.status !== "ready") {
+		return null;
+	}
+
+	const { illustrationUrl } = await normalizeReadyIllustration(illustration, getSignedUrl);
+	return illustrationUrl
+		? { url: illustrationUrl, expiresInSeconds: ILLUSTRATION_SIGNED_URL_EXPIRES_IN_SECONDS }
+		: null;
+}
+
 export async function revealCard(sessionId: string): Promise<CardBackData> {
 	const supabase = createServerClient();
 	const userId = await requireAuthenticatedUserId(supabase);

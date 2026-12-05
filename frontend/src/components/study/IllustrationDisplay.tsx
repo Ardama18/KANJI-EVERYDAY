@@ -4,9 +4,12 @@ import type { IllustrationDisplayStatus } from "@/actions/session-actions";
 import Image from "next/image";
 import { useState } from "react";
 
+import { STUDY_ILLUSTRATION_SIZE } from "./study-illustration-preload";
+
 type IllustrationDisplayProps = {
 	illustrationStatus: IllustrationDisplayStatus;
 	illustrationUrl: string | null;
+	preloadedIllustrationUrl?: string | null;
 };
 
 type IllustrationRenderState = "hidden" | "loading" | "failed" | "image" | "fallback";
@@ -59,15 +62,17 @@ const renderPlaceholder = (
 export function IllustrationDisplay({
 	illustrationStatus,
 	illustrationUrl,
+	preloadedIllustrationUrl,
 }: IllustrationDisplayProps) {
 	const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
-	const imageLoadFailed = illustrationUrl !== null && failedImageUrl === illustrationUrl;
+	const [failedPreloadedUrl, setFailedPreloadedUrl] = useState<string | null>(null);
+	const src =
+		preloadedIllustrationUrl && preloadedIllustrationUrl !== failedPreloadedUrl
+			? preloadedIllustrationUrl
+			: illustrationUrl;
+	const imageLoadFailed = src !== null && failedImageUrl === src;
 
-	const renderState = resolveIllustrationRenderState(
-		illustrationStatus,
-		imageLoadFailed,
-		illustrationUrl
-	);
+	const renderState = resolveIllustrationRenderState(illustrationStatus, imageLoadFailed, src);
 
 	if (renderState === "hidden") {
 		return null;
@@ -79,18 +84,21 @@ export function IllustrationDisplay({
 				renderPlaceholder(TEST_IDS.loading, "イラストを準備しています...")}
 			{renderState === "failed" && renderPlaceholder(TEST_IDS.failed, "イラストは準備中です")}
 			{renderState === "fallback" && renderPlaceholder(TEST_IDS.fallback, "イラストは準備中です")}
-			{renderState === "image" && illustrationUrl !== null && (
+			{renderState === "image" && src !== null && (
 				<Image
+					key={src}
 					data-testid={TEST_IDS.image}
-					src={illustrationUrl}
+					src={src}
 					alt="カードのイラスト"
-					width={512}
-					height={512}
-					sizes="(max-width: 768px) 280px, 280px"
+					{...STUDY_ILLUSTRATION_SIZE}
 					loading="lazy"
 					className="h-auto w-full rounded-xl object-cover"
 					onError={() => {
-						setFailedImageUrl(illustrationUrl);
+						if (src === preloadedIllustrationUrl && src !== illustrationUrl) {
+							setFailedPreloadedUrl(src);
+						} else {
+							setFailedImageUrl(src);
+						}
 					}}
 				/>
 			)}
