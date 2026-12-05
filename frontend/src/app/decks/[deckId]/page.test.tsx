@@ -4,6 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const getDeckLearningMetricsMock = vi.hoisted(() => vi.fn());
 const getDeckOverviewMock = vi.hoisted(() => vi.fn());
 const notFoundMock = vi.hoisted(() => vi.fn<() => never>());
+const getGuardianBootstrap = vi.hoisted(() =>
+	vi.fn(async () => ({ self: { status: "unmanaged" } }))
+);
+
+vi.mock("@/lib/guardian/server", () => ({ getGuardianBootstrap }));
 
 vi.mock("@/actions/deck-actions", () => ({
 	getDeckLearningMetrics: getDeckLearningMetricsMock,

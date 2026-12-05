@@ -353,14 +353,15 @@ const setupClient = (options: SetupOptions = {}) => {
 	});
 
 	const rpcMock = vi.fn().mockResolvedValue(
-		options.deleteDeckRpcResult ?? {
-			data: {
-				deckId: VALID_DECK_ID,
-				deletedAt: "2026-08-01T00:00:00.000Z",
-				closedSessionCount: 0,
-			},
-			error: null,
-		}
+		options.updateStudyLimitResult ??
+			options.deleteDeckRpcResult ?? {
+				data: {
+					deckId: VALID_DECK_ID,
+					deletedAt: "2026-08-01T00:00:00.000Z",
+					closedSessionCount: 0,
+				},
+				error: null,
+			}
 	);
 
 	createServerClientMock.mockReturnValue({
@@ -1367,7 +1368,7 @@ describe("frontend/src/actions/deck-actions.ts", () => {
 	});
 
 	it("UT-S17-UPDATE-LIMIT-OWNER-SUCCESS: 本人所有デッキだけ一日最大枚数を更新する", async () => {
-		const { decksUpdateMock, decksUpdateIdEqMock, decksUpdateOwnerEqMock } = setupClient({
+		const { rpcMock, decksUpdateMock } = setupClient({
 			userId: "owner-user-1",
 			updateStudyLimitResult: { data: { id: "deck-1" }, error: null },
 		});
@@ -1377,9 +1378,11 @@ describe("frontend/src/actions/deck-actions.ts", () => {
 
 		const result = await updateDeckStudyLimit(DECK_STUDY_LIMIT_ACTION_INITIAL_STATE, formData);
 
-		expect(decksUpdateMock).toHaveBeenCalledWith({ daily_study_limit: 25 });
-		expect(decksUpdateIdEqMock).toHaveBeenCalledWith("id", "deck-1");
-		expect(decksUpdateOwnerEqMock).toHaveBeenCalledWith("owner_user_id", "owner-user-1");
+		expect(rpcMock).toHaveBeenCalledWith("guardian_set_own_limit", {
+			p_deck_id: "deck-1",
+			p_limit: 25,
+		});
+		expect(decksUpdateMock).not.toHaveBeenCalled();
 		expect(revalidatePathMock).toHaveBeenCalledWith("/decks");
 		expect(revalidatePathMock).toHaveBeenCalledWith("/decks/deck-1");
 		expect(result).toEqual({ status: "success", message: "一日最大枚数を保存しました。" });

@@ -4,6 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const getDecksWithCountsMock = vi.hoisted(() => vi.fn());
 const deleteDeckMock = vi.hoisted(() => vi.fn());
 
+vi.mock("@/lib/guardian/server", () => ({
+	getGuardianBootstrap: async () => ({ enabled: false }),
+}));
+
 vi.mock("@/actions/deck-actions", () => ({
 	deleteDeck: deleteDeckMock,
 	getDecksWithCounts: getDecksWithCountsMock,
