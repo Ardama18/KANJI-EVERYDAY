@@ -9,11 +9,16 @@ import {
 	revealCard,
 } from "@/actions/session-actions";
 import type { Rating } from "@/lib/srs/types";
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 
 import { CardBack } from "./CardBack";
 import { CardFront } from "./CardFront";
 import { SessionComplete } from "./SessionComplete";
+import {
+	type StudyIllustrationPreload,
+	preloadStudyIllustration,
+	reusableStudyIllustrationUrl,
+} from "./study-illustration-preload";
 
 type StudyClientProps = {
 	deckId: string;
@@ -23,7 +28,13 @@ type StudyClientProps = {
 
 type StudyState =
 	| { phase: "front"; card: CardFrontData }
-	| { phase: "back"; card: CardFrontData; backData: CardBackData }
+	| { phase: "revealing"; card: CardFrontData }
+	| {
+			phase: "back";
+			card: CardFrontData;
+			backData: CardBackData;
+			preloadedIllustrationUrl?: string | null;
+	  }
 	| { phase: "complete"; summary: StudySummary }
 	| { phase: "loading" };
 
@@ -42,6 +53,33 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 	const [state, setState] = useState<StudyState>(toInitialStudyState(initialState));
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
 	const [isPending, startTransition] = useTransition();
+	const preloadedIllustration = useRef<{
+		card: CardFrontData;
+		value: StudyIllustrationPreload;
+	} | null>(null);
+	const preloadCard = state.phase === "front" || state.phase === "revealing" ? state.card : null;
+
+	useEffect(() => {
+		if (!preloadCard) {
+			return;
+		}
+
+		const controller = new AbortController();
+		void preloadStudyIllustration(preloadCard.sessionId, preloadCard.cardId, controller.signal)
+			.then((value) => {
+				if (value && !controller.signal.aborted) {
+					preloadedIllustration.current = { card: preloadCard, value };
+				}
+			})
+			.catch(() => {
+				// The regular reveal response still supplies the illustration.
+			});
+
+		return () => {
+			controller.abort();
+			preloadedIllustration.current = null;
+		};
+	}, [preloadCard]);
 
 	const currentSessionId = useMemo(() => {
 		if (state.phase === "front" || state.phase === "back") {
@@ -58,15 +96,20 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 
 		const currentCard = state.card;
 		setErrorMessage(null);
-		setState({ phase: "loading" });
+		setState({ phase: "revealing", card: currentCard });
 
 		startTransition(() => {
 			revealCard(currentCard.sessionId)
 				.then((backData) => {
+					const preload = preloadedIllustration.current;
 					setState({
 						phase: "back",
 						card: currentCard,
 						backData,
+						preloadedIllustrationUrl:
+							preload?.card === currentCard && backData.cardId === currentCard.cardId
+								? reusableStudyIllustrationUrl(preload.value, backData.illustrationUrl)
+								: null,
 					});
 				})
 				.catch(() => {
@@ -136,6 +179,7 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 				<CardBack
 					card={state.card}
 					backData={state.backData}
+					preloadedIllustrationUrl={state.preloadedIllustrationUrl}
 					deckId={deckId}
 					deckName={deckName}
 					disabled={isPending}
@@ -147,7 +191,7 @@ export function StudyClient({ deckId, deckName, initialState }: StudyClientProps
 				<SessionComplete deckName={deckName} summary={state.summary} />
 			) : null}
 
-			{state.phase === "loading" ? (
+			{state.phase === "loading" || state.phase === "revealing" ? (
 				<div className="flex min-h-[60dvh] items-center justify-center">
 					<div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-600">
 						読み込み中...

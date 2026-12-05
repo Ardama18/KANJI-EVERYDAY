@@ -23,6 +23,7 @@ vi.mock("next/navigation", () => ({
 
 import {
 	getNextCard,
+	getStudyIllustrationPreload,
 	getStudySessionState,
 	normalizeIllustrationState,
 	rateCard,
@@ -260,8 +261,9 @@ const createRevealCardClient = (options: {
 	illustration: Record<string, unknown> | null;
 	mnemonic?: Record<string, unknown> | null;
 	activeDeck?: Record<string, unknown> | null;
+	session?: Record<string, unknown>;
 }) => {
-	const sessionSelectChain = createRequireSessionChain(createSessionRow(false));
+	const sessionSelectChain = createRequireSessionChain(options.session ?? createSessionRow(false));
 	const deckSelectChain = createOwnedDeckSelectChain(
 		options.activeDeck === undefined ? { id: "deck-1" } : options.activeDeck
 	);
@@ -911,6 +913,74 @@ describe("frontend/src/actions/session-actions.ts", () => {
 		expect(sessionUpdateMock).not.toHaveBeenCalled();
 		expect(client.from).not.toHaveBeenCalledWith("cards");
 		expect(client.from).not.toHaveBeenCalledWith("review_states");
+	});
+
+	it("先読みは現在のカードの生成済み画像だけを返し、学習状態に触れない", async () => {
+		const { client, sessionUpdateMock } = createRevealCardClient({
+			illustrationKey: "key-1",
+			illustration: { status: "ready", storage_path: "user-1/ready.png" },
+		});
+		createServerClientMock.mockReturnValue(client);
+		getSignedUrlMock.mockResolvedValue("https://example.supabase.co/ready.png?token=early");
+
+		await expect(getStudyIllustrationPreload("session-2", "card-1")).resolves.toEqual({
+			url: "https://example.supabase.co/ready.png?token=early",
+			expiresInSeconds: 3600,
+		});
+		expect(getSignedUrlMock).toHaveBeenCalledWith("user-1/ready.png", 3600);
+		expect(sessionUpdateMock).not.toHaveBeenCalled();
+		expect(triggerIllustrationGenerationMock).not.toHaveBeenCalled();
+		expect(client.from).not.toHaveBeenCalledWith("review_states");
+		expect(client.from).not.toHaveBeenCalledWith("card_mnemonics");
+	});
+
+	it.each([
+		{ status: "pending", storage_path: "user-1/pending.png" },
+		{ status: "failed", storage_path: null },
+		{ status: "ready", storage_path: "user-2/private.png" },
+		null,
+	])("先読み対象外の画像 %j は署名も生成もしない", async (illustration) => {
+		const { client } = createRevealCardClient({ illustrationKey: "key-1", illustration });
+		createServerClientMock.mockReturnValue(client);
+
+		await expect(getStudyIllustrationPreload("session-2", "card-1")).resolves.toBeNull();
+		expect(getSignedUrlMock).not.toHaveBeenCalled();
+		expect(triggerIllustrationGenerationMock).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ current_card_id: "card-2" },
+		{ revealed: true },
+		{ finished_at: "2026-02-24T01:00:00.000Z" },
+	])("先読み時に学習状態が変わっていた場合 %j はカードにアクセスしない", async (session) => {
+		const { client } = createRevealCardClient({
+			illustrationKey: null,
+			illustration: null,
+			session: { ...createSessionRow(false), ...session },
+		});
+		createServerClientMock.mockReturnValue(client);
+
+		await expect(getStudyIllustrationPreload("session-2", "card-1")).resolves.toBeNull();
+		expect(client.from).not.toHaveBeenCalledWith("cards");
+	});
+
+	it("先読みでは認証とアクティブなデッキの所有権を確認する", async () => {
+		const { client } = createRevealCardClient({
+			illustrationKey: null,
+			illustration: null,
+			activeDeck: null,
+		});
+		createServerClientMock.mockReturnValueOnce({ ...client, auth: createAuth(null) });
+		await expect(getStudyIllustrationPreload("session-2", "card-1")).rejects.toThrow(
+			RedirectSignal
+		);
+		expect(client.from).not.toHaveBeenCalled();
+
+		createServerClientMock.mockReturnValueOnce(client);
+		await expect(getStudyIllustrationPreload("session-2", "card-1")).rejects.toThrow(
+			"Deck not found"
+		);
+		expect(client.from).not.toHaveBeenCalledWith("cards");
 	});
 
 	it("UT-S29-STUDY-DELETED-DECK-RATE: 削除済みdeckのsessionIdではreview_statesとsession queueを更新しない", async () => {

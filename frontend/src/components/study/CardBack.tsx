@@ -11,6 +11,7 @@ import { RatingButtons } from "./RatingButtons";
 type CardBackProps = {
 	card: CardFrontData;
 	backData: CardBackData;
+	preloadedIllustrationUrl?: string | null;
 	deckName: string;
 	deckId: string;
 	disabled?: boolean;
@@ -20,6 +21,7 @@ type CardBackProps = {
 export function CardBack({
 	card,
 	backData,
+	preloadedIllustrationUrl,
 	deckName,
 	deckId,
 	disabled = false,
@@ -47,6 +49,7 @@ export function CardBack({
 						<IllustrationDisplay
 							illustrationStatus={backData.illustrationStatus}
 							illustrationUrl={backData.illustrationUrl}
+							preloadedIllustrationUrl={preloadedIllustrationUrl}
 						/>
 						<MnemonicExplanation
 							illustrationStatus={backData.illustrationStatus}
