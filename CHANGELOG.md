@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.7.0.0] - 2026-12-06
+
+### Added
+
+- Added settings for linked parents to adjust each child's daily total study limit per deck. Children can view the limit while it is managed by a parent.
+- New study sessions use the saved limit. Sessions already in progress retain their original queue.
+
 ## [0.6.1.0] - 2026-07-29
 
 ### Changed

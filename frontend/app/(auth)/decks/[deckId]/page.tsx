@@ -10,6 +10,7 @@ import {
 	summarizePlannedStudy,
 } from "@/lib/deck/study-status";
 import { isAiCardImportEnabled } from "@/lib/env";
+import { getGuardianBootstrap } from "@/lib/guardian/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
@@ -43,6 +44,7 @@ export default async function DeckOverviewPage({ params }: DeckOverviewPageProps
 
 	const today = getTodayJST();
 	const metrics = await getDeckLearningMetrics(params.deckId);
+	const guardian = await getGuardianBootstrap();
 	const plannedStudy = summarizePlannedStudy({
 		counts: overview.counts,
 		studiedToday: overview.studiedToday,
@@ -165,12 +167,22 @@ export default async function DeckOverviewPage({ params }: DeckOverviewPageProps
 				<p className="mt-1 text-sm text-slate-600">
 					{`一日最大 ${overview.dailyStudyLimit}枚 / 新規は最大 ${overview.newLimitPerDay}枚`}
 				</p>
-				<DeckStudyLimitForm
-					key={`${overview.id}:${overview.dailyStudyLimit}`}
-					deckId={overview.id}
-					dailyStudyLimit={overview.dailyStudyLimit}
-					newLimitPerDay={overview.newLimitPerDay}
-				/>
+				{guardian?.self.status === "unmanaged" ? (
+					<DeckStudyLimitForm
+						key={`${overview.id}:${overview.dailyStudyLimit}`}
+						deckId={overview.id}
+						dailyStudyLimit={overview.dailyStudyLimit}
+						newLimitPerDay={overview.newLimitPerDay}
+					/>
+				) : (
+					<p className="mt-2 text-sm text-slate-600">
+						{guardian
+							? guardian.self.status === "managed"
+								? "保護者が設定します。"
+								: "現在の上限で学習を続けられます。"
+							: "学習設定を取得できませんでした。"}
+					</p>
+				)}
 			</section>
 
 			{isAiCardImportEnabled() ? (

@@ -912,6 +912,46 @@ export type Database = {
 			[_ in never]: never;
 		};
 		Functions: {
+			guardian_bootstrap: {
+				Args: Record<PropertyKey, never>;
+				Returns: Json;
+			};
+			guardian_create_invite: {
+				Args: Record<PropertyKey, never>;
+				Returns: Json;
+			};
+			guardian_claim_invite: {
+				Args: { p_code: string };
+				Returns: Json;
+			};
+			guardian_confirm_invite: {
+				Args: { p_invite_id: string; p_verification_code: string };
+				Returns: Json;
+			};
+			guardian_cancel_invite: {
+				Args: { p_invite_id: string };
+				Returns: Json;
+			};
+			guardian_set_own_limit: {
+				Args: { p_deck_id: string; p_limit: number };
+				Returns: Json;
+			};
+			guardian_list_child_decks: {
+				Args: { p_child_id: string; p_link_id: string };
+				Returns: Json;
+			};
+			guardian_set_child_limit: {
+				Args: { p_child_id: string; p_link_id: string; p_deck_id: string; p_limit: number };
+				Returns: Json;
+			};
+			guardian_suspend: {
+				Args: { p_link_id: string };
+				Returns: Json;
+			};
+			guardian_release: {
+				Args: { p_actor_id: string; p_child_id: string; p_link_id: string };
+				Returns: Json;
+			};
 			ai_s13_assert_managed_card: {
 				Args: { p_owner_user_id: string; p_card_id: string };
 				Returns: string;

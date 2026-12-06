@@ -573,38 +573,6 @@ const parseDailyStudyLimitInput = (value: unknown): number | null => {
 	return parsed;
 };
 
-type DeckStudyLimitUpdateTable = {
-	update: (values: Database["public"]["Tables"]["decks"]["Update"]) => {
-		eq: (
-			column: string,
-			value: string
-		) => {
-			eq: (
-				column: string,
-				value: string
-			) => {
-				is: (
-					column: string,
-					value: null
-				) => {
-					select: (columns: string) => {
-						maybeSingle: () => Promise<{
-							data: Pick<Database["public"]["Tables"]["decks"]["Row"], "id"> | null;
-							error: { message: string } | null;
-						}>;
-					};
-				};
-				select: (columns: string) => {
-					maybeSingle: () => Promise<{
-						data: Pick<Database["public"]["Tables"]["decks"]["Row"], "id"> | null;
-						error: { message: string } | null;
-					}>;
-				};
-			};
-		};
-	};
-};
-
 export async function updateDeckStudyLimit(
 	previousState: DeckStudyLimitActionState,
 	formData: FormData
@@ -628,14 +596,10 @@ export async function updateDeckStudyLimit(
 		return { status: "error", message: "ログインが必要です。" };
 	}
 
-	const table = supabase.from("decks") as unknown as DeckStudyLimitUpdateTable;
-	const { data, error } = await table
-		.update({ daily_study_limit: dailyStudyLimit })
-		.eq("id", normalizedDeckId)
-		.eq("owner_user_id", authData.user.id)
-		.is("deleted_at", null)
-		.select("id")
-		.maybeSingle();
+	const { data, error } = await supabase.rpc("guardian_set_own_limit", {
+		p_deck_id: normalizedDeckId,
+		p_limit: dailyStudyLimit,
+	});
 
 	if (error || data === null) {
 		return {

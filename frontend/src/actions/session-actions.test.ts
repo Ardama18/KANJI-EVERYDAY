@@ -480,6 +480,30 @@ describe("frontend/src/actions/session-actions.ts", () => {
 		expect(studyInsertMock).not.toHaveBeenCalled();
 	});
 
+	it("reuses the revealed session after the parent lowers the daily limit", async () => {
+		const deck = createOwnedDeckSelectChain({
+			id: "deck-1",
+			owner_user_id: "user-1",
+			name: "漢字",
+			daily_study_limit: 1,
+			new_limit_per_day: 10,
+		});
+		const active = createActiveSessionSelectChain(createSessionRow(true));
+		const insert = vi.fn();
+		const from = vi.fn((table: string) => {
+			if (table === "decks") return { select: deck.selectMock };
+			if (table === "study_sessions") return { select: active.selectMock, insert };
+			throw new Error(`Unexpected recomputation: ${table}`);
+		});
+		createServerClientMock.mockReturnValue({ auth: createAuth("user-1"), from });
+
+		await expect(startStudySession("deck-1")).resolves.toMatchObject({
+			status: "active",
+			sessionId: createSessionRow(true).id,
+		});
+		expect(insert).not.toHaveBeenCalled();
+	});
+
 	it("UT-S17-START-DAILY-REMAINING-LIMIT: JST当日学習済み枚数を引いた残枠でキューを作る", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-02-23T15:30:00.000Z"));
